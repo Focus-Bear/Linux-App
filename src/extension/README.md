@@ -1,4 +1,4 @@
-> **Legacy:** this is the earlier per-browser extension. It is replaced by the unified extension in the `chrome_extension` repository and kpet in this repository in case anything in it is missing from the unified one. 
+> **Legacy:** this is the earlier per-browser extension. It is replaced by the unified extension in the `chrome_extension` repository and kept in this repository in case anything in it is missing from the unified one. 
 
 # Focus Bear Blocker (Firefox extension)
 
@@ -38,7 +38,7 @@ Firefox removes temporary add-ons when it closes, so repeat this after each rest
 1. Open `chrome://extensions` and enable **Developer mode**
 2. Click **Load unpacked** and select `src/extension-chrome/`
 
-The manifest the app writes for these browsers only allows the **production** extension ID (`CHROME_EXTENSION_ID` in `src/electron/main.js`). If Chrome reports that access to the native messaging host is forbidden, the ID of your unpacked extension differs from that constant. See [Development Setup](../../docs/BLOCKING.md#development-setup).
+The manifest the app writes for these browsers only allows the extension IDs in `BUILT_IN_CHROME_EXTENSION_IDS` (`src/electron/main.js`), plus any in the `FOCUSBEAR_CHROME_EXTENSION_IDS` environment variable. If Chrome reports that access to the native messaging host is forbidden, the ID of your unpacked extension is not one of them. See [Development Setup](../../docs/BLOCKING.md#development-setup).
 
 ### 4. Test the connection
 

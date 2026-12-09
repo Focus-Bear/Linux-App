@@ -75,7 +75,7 @@ const API = {
       else {return ipcRenderer.send("focus-session-false");}
     },
 
-    // Send a pause request 
+    // Pause or resume the running focus session. Groundwork: no screen calls this yet.
     setFocusPaused: function(paused) {
         return ipcRenderer.send('focus-session-pause', paused); 
     },

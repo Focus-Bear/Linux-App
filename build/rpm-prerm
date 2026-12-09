@@ -10,5 +10,8 @@ if [ "$1" = "0" ]; then
     rm -f /usr/local/bin/focusbear-native-host
     rm -f /usr/lib/mozilla/native-messaging-hosts/com.focusbear.host.json
     rm -f /usr/lib64/mozilla/native-messaging-hosts/com.focusbear.host.json
+    # Manifest name used before the host was renamed; an upgraded install may still have it.
+    rm -f /usr/lib/mozilla/native-messaging-hosts/com.focusbear.native_host.json
+    rm -f /usr/lib64/mozilla/native-messaging-hosts/com.focusbear.native_host.json
     rm -f /usr/lib/systemd/user/focusbear.service
 fi

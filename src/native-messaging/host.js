@@ -8,10 +8,11 @@
 import { appendFileSync, readlinkSync } from 'fs';
 import { createConnection } from 'net';
 import { tmpdir } from 'os';
-import { join } from 'path'; 
+import { join } from 'path';
+import { detectBrowserFromExePath, frameNativeMessage } from './hostProtocol.js';
 
-// Must match SOCKET_PATH in main.js 
-const SOCKET_PATH = process.platform === "win32" ? "\\\\.\\pipe\\focusbear" : "/tmp/focusbear.sock";
+// Must match SOCKET_PATH in main.js
+const SOCKET_PATH = '/tmp/focusbear.sock';
 
 const LOG_PATH = join(tmpdir(), 'focusbear-native-host.log');
 
@@ -22,22 +23,21 @@ const SESSION_REQUESTS = new Set ([
   'REQUEST_SESSION_CANCEL'
 ]);
 
+// Must match the add-on ID in the Firefox native messaging manifest written by main.js
+const FIREFOX_EXTENSION_ID = 'focusbear@focusbear.io';
+const HEARTBEAT_INTERVAL_MS = 10000;
+
 let appSocket = null;
-let socketBuf = ''; 
+let socketBuf = '';
 let isConnectedToApp = false;
-let cachedBrowserId = null;
-let browserIdentifiedByHost = false;
 let pendingBlocklistCallback = null;
 let pendingBlocklistTimeout = null;
 
 // Native messaging uses length-prefixed JSON messages
 function sendMessage(message) {
-  const buffer = Buffer.from(JSON.stringify(message));
-  const header = Buffer.alloc(4);
-  header.writeUInt32LE(buffer.length, 0);
-
-  process.stdout.write(header);
-  process.stdout.write(buffer);
+  const { frame, isOversized } = frameNativeMessage(message);
+  if (isOversized) log(`Message ${message.type} is over the 1 MB limit; sent an ERROR instead`);
+  process.stdout.write(frame);
 }
 
 function readMessage(callback) {
@@ -72,27 +72,50 @@ function log(message) {
 const LAUNCH_ARGS = process.argv.slice(2);
 const LAUNCHED_BY_CHROMIUM_FAMILY = LAUNCH_ARGS.some(a => a.startsWith('chrome-extension://'));
 
+// Firefox launches the host with the manifest path and the add-on ID as arguments.
+const LAUNCHED_BY_FIREFOX = LAUNCH_ARGS.includes(FIREFOX_EXTENSION_ID);
+
 function detectBrowserFromParent() {
   try {
-    const exe = readlinkSync(`/proc/${process.ppid}/exe`).toLowerCase();
-    if (exe.includes('firefox')) return 'firefox';
-    if (exe.includes('chromium')) return 'chromium';
-    if (exe.includes('brave')) return 'brave';
-    if (exe.includes('opera')) return 'opera';
-    if (exe.includes('chrome')) return 'chrome';
-    log(`Parent executable not recognised: ${exe}`);
+    const exePath = readlinkSync(`/proc/${process.ppid}/exe`);
+    const browser = detectBrowserFromExePath(exePath);
+    if (!browser) log(`Parent executable not recognised: ${exePath}`);
+    return browser;
   } catch (error) {
     log(`Could not read parent process: ${error.message}`);
+    return null;
   }
-  return null;
 }
 
-// Identify the browser from the host's own parent process, so the first handshake and the heartbeat
-// carry the right name instead of waiting for the extension's PING.
-cachedBrowserId = detectBrowserFromParent();
-browserIdentifiedByHost = cachedBrowserId !== null;
-if (!cachedBrowserId && LAUNCHED_BY_CHROMIUM_FAMILY) cachedBrowserId = 'chrome';
-log (`Detected Browser: ${cachedBrowserId ?? 'unknown'} (by host: ${browserIdentifiedByHost})`);
+// Identify the browser from the host's own launch, so the first handshake and the heartbeat
+// carry the right name instead of waiting for the extension's PING. "chrome" for an unrecognised
+// Chromium-family parent is only a guess, so it is reported as not identified by the host and
+// the app will not close a browser on the strength of it.
+function identifyBrowser() {
+  const browserFromParent = detectBrowserFromParent();
+  if (browserFromParent) return { browserId: browserFromParent, identifiedByHost: true };
+  if (LAUNCHED_BY_FIREFOX) return { browserId: 'firefox', identifiedByHost: true };
+  if (LAUNCHED_BY_CHROMIUM_FAMILY) return { browserId: 'chrome', identifiedByHost: false };
+  return { browserId: null, identifiedByHost: false };
+}
+
+const identifiedBrowser = identifyBrowser();
+let cachedBrowserId = identifiedBrowser.browserId;
+const browserIdentifiedByHost = identifiedBrowser.identifiedByHost;
+log(`Detected Browser: ${cachedBrowserId ?? 'unknown'} (by host: ${browserIdentifiedByHost})`);
+
+function sendToApp(message) {
+  appSocket.write(JSON.stringify(message) + '\n');
+}
+
+function announceBrowserToApp(type) {
+  sendToApp({
+    type,
+    browser: cachedBrowserId,
+    identifiedByHost: browserIdentifiedByHost,
+    timestamp: Date.now(),
+  });
+}
 
 // Connect to Electron app via Unix socket
 function connectToApp() {
@@ -106,7 +129,7 @@ function connectToApp() {
     isConnectedToApp = true;
 
     // Send initial handshake — include cached browser ID if known (covers reconnects)
-    appSocket.write(JSON.stringify({ type: 'NATIVE_HOST_CONNECTED', browser: cachedBrowserId }) + '\n');
+    announceBrowserToApp('NATIVE_HOST_CONNECTED');
   });
 
   appSocket.on('data', (data) => {
@@ -215,9 +238,9 @@ connectToApp();
 // Setup Heartbeat for extension detection.
 setInterval(() => {
   if (isConnectedToApp && appSocket && cachedBrowserId) {
-    appSocket.write(JSON.stringify({ type: 'PING', browser: cachedBrowserId, timestamp: Date.now() }) + '\n');
+    announceBrowserToApp('PING');
   }
-}, 10000);
+}, HEARTBEAT_INTERVAL_MS);
 
 // Handle messages from the extension
 readMessage((message) => {
@@ -269,7 +292,7 @@ readMessage((message) => {
         connectedToApp: isConnectedToApp
       });
       if (isConnectedToApp && appSocket && browserChanged) {
-        appSocket.write(JSON.stringify({ type: 'NATIVE_HOST_CONNECTED', browser: cachedBrowserId }) + '\n');
+        announceBrowserToApp('NATIVE_HOST_CONNECTED');
       }
       break;
     }
