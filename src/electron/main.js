@@ -11,6 +11,8 @@ import { promisify } from 'util';
 import "./Blocker.js"
 import { setBroadcastFunction } from './Blocker.js';
 import { focusState } from './focusState.js';
+import { createLineBuffer } from './lineBuffer.js';
+import { createSessionTiming, sanitizeSessionDetail } from './sessionTiming.js';
 import SimpleUrlGrabber from './simpleUrlGrabber.js';
 import dotenv from 'dotenv';
 import { promises as fs } from 'fs';
@@ -22,8 +24,28 @@ dotenv.config();
 const execFileAsync = promisify(execFile);
 
 const SOCKET_PATH = '/tmp/focusbear.sock';
+const SOCKET_FILE_MODE = 0o600;
+// A blocklist or whitelist is the largest thing a host sends; anything bigger than this without
+// a newline is not one of our messages.
+const MAX_PENDING_SOCKET_CHARS = 4 * 1024 * 1024;
+// The host pings every 10 seconds, so two missed pings mean a hung connection.
+const HOST_SILENCE_LIMIT_MS = 20000;
+const SESSION_REQUEST_PREFIX = 'REQUEST_SESSION_';
+const SESSION_REQUEST = Object.freeze({
+  START: `${SESSION_REQUEST_PREFIX}START`,
+  PAUSE: `${SESSION_REQUEST_PREFIX}PAUSE`,
+  RESUME: `${SESSION_REQUEST_PREFIX}RESUME`,
+  CANCEL: `${SESSION_REQUEST_PREFIX}CANCEL`,
+});
+const SESSION_EVENT = Object.freeze({
+  START: 'SESSION_START',
+  PAUSE: 'SESSION_PAUSE',
+  RESUME: 'SESSION_RESUME',
+  CANCEL: 'SESSION_CANCEL',
+});
 let socketServer = null;
-const socketClients = new Map();       // socket → {browser: string|null, lastPing: number}
+// socket → {browser: string|null, identifiedByHost: boolean, lastPing: number}
+const socketClients = new Map();
 let currentBlocklist = [];
 let currentWhitelist = [];
 let warningWindow = null;
@@ -38,18 +60,23 @@ let selectedBrowsers = ['firefox']; // persisted from setup; updated via applySe
 
 const BROWSER_PGREP_PATTERNS = {
   firefox:  ['firefox'],
-  chrome:   ['google-chrome'],
+  chrome:   ['google-chrome', '/opt/google/chrome/chrome'],
   chromium: ['chromium'],
   brave:    ['brave'],
   opera:    ['opera'],
 };
 
+const PKILL_EXACT_NAME = '-x';
+const PKILL_FULL_COMMAND_LINE = '-f';
+
+// pkill arguments per browser. Chrome and snap Chromium both run as a process named "chrome",
+// so those two are matched on their install path to avoid closing one for the other.
 const BROWSER_KILL_TARGETS = {
-  firefox:  ['firefox', 'firefox-bin', 'firefox-esr'],
-  chrome:   ['google-chrome'],
-  chromium: ['chromium', 'chromium-browser'],
-  brave:    ['brave', 'brave-browser'],
-  opera:    ['opera'],
+  firefox:  [[PKILL_EXACT_NAME, 'firefox'], [PKILL_EXACT_NAME, 'firefox-bin'], [PKILL_EXACT_NAME, 'firefox-esr']],
+  chrome:   [[PKILL_EXACT_NAME, 'google-chrome'], [PKILL_FULL_COMMAND_LINE, '^/opt/google/chrome(-beta|-unstable)?/chrome']],
+  chromium: [[PKILL_EXACT_NAME, 'chromium'], [PKILL_EXACT_NAME, 'chromium-browser'], [PKILL_FULL_COMMAND_LINE, '^/snap/chromium/[^ ]*/chrome']],
+  brave:    [[PKILL_EXACT_NAME, 'brave'], [PKILL_EXACT_NAME, 'brave-browser']],
+  opera:    [[PKILL_EXACT_NAME, 'opera']],
 };
 
 function getWhitelistPath() {
@@ -67,12 +94,97 @@ async function loadWhitelistFromDisk() {
   }
 }
 
+function isWhitelistEntry(entry) {
+  return entry !== null && typeof entry === 'object' && Number.isFinite(entry.expiresAt);
+}
+
 async function saveWhitelistToDisk(entries) {
   try {
     await fs.writeFile(getWhitelistPath(), JSON.stringify(entries, null, 2));
   } catch (error) {
     console.error('[Whitelist] Failed to save:', error.message);
   }
+}
+
+// Besides recording state, this notifies the renderer
+// and cancels any open extension warning for this browser
+function markBrowserConnected(socket, message) {
+  const { browser } = message;
+  const client = socketClients.get(socket);
+  if (client) {
+    client.browser = browser;
+    client.identifiedByHost = message.identifiedByHost === true;
+  }
+  browserLastConnected.set(browser, Date.now());
+  if (!connectedBrowsers.has(browser)) {
+    connectedBrowsers.add(browser);
+    if (mainWindow) mainWindow.webContents.send('extension-connected', browser);
+  }
+  if (!warningBrowserId || warningBrowserId === browser) cancelExtensionWarning();
+}
+
+function sendToSocket(socket, type, extra = {}) {
+  socket.write(JSON.stringify({ type, ...extra, timestamp: Date.now() }) + '\n');
+}
+
+function hasNamedBrowser(message) {
+  return typeof message.browser === 'string' && message.browser !== '' && message.browser !== 'unknown';
+}
+
+// A second host for the same browser is normal (two profiles, or the legacy and unified
+// extensions side by side), so only a socket that has stopped pinging is replaced.
+function evictStaleSocketsFor(browser, currentSocket) {
+  const now = Date.now();
+  for (const [otherSocket, client] of socketClients) {
+    if (otherSocket === currentSocket || client.browser !== browser) continue;
+    if (now - client.lastPing <= HOST_SILENCE_LIMIT_MS) continue;
+    console.log(`[Socket] Evicting stale ${browser} socket (new host connected)`);
+    otherSocket.destroy();
+    socketClients.delete(otherSocket);
+  }
+}
+
+function handleHostMessage(socket, message) {
+  const browserTag = message.browser ? ` (${message.browser})` : '';
+  console.log(`[Socket] Received from native host: ${message.type}${browserTag}`);
+
+  if (socketClients.has(socket)) socketClients.get(socket).lastPing = Date.now();
+
+  if (message.type === 'NATIVE_HOST_CONNECTED') {
+    if (!hasNamedBrowser(message)) return;
+    evictStaleSocketsFor(message.browser, socket);
+    markBrowserConnected(socket, message);
+    console.log(`[Socket] Host identified as ${message.browser} on connect`);
+  } else if (message.type === 'PING') {
+    if (hasNamedBrowser(message)) markBrowserConnected(socket, message);
+  } else if (message.type === 'GET_BLOCKLIST') {
+    console.log(`[Socket] Sending blocklist: ${currentBlocklist.length} entries`);
+    sendToSocket(socket, 'BLOCKLIST_RESPONSE', { data: currentBlocklist });
+  } else if (message.type === 'GET_WHITELIST') {
+    const active = currentWhitelist.filter(e => e.expiresAt > Date.now());
+    console.log(`[Socket] Sending whitelist: ${active.length} entries`);
+    sendToSocket(socket, 'WHITELIST_RESPONSE', { data: active });
+  } else if (message.type === 'WHITELIST_UPDATE') {
+    if (!Array.isArray(message.data)) return;
+    currentWhitelist = message.data.filter(e => isWhitelistEntry(e) && e.expiresAt > Date.now());
+    console.log(`[Socket] Whitelist updated: ${currentWhitelist.length} entries`);
+    saveWhitelistToDisk(currentWhitelist);
+  } else if (typeof message.type === 'string' && message.type.startsWith(SESSION_REQUEST_PREFIX)) {
+    handleSessionRequest(socket, message);
+  }
+}
+
+// Chrome: SW suspension is normal — alarm reconnects within 60s. 70s grace avoids false positives.
+// Firefox: MV2 background is persistent, so disconnect means crash/disable. 5s grace.
+function warnIfBrowserStaysDisconnected(closedBrowser) {
+  const gracePeriod = closedBrowser === 'firefox' ? 5000 : 70000;
+  setTimeout(async () => {
+    if ([...socketClients.values()].some(c => c.browser === closedBrowser)) return;
+    if (!extensionWarningActive && await isBrowserRunning(closedBrowser)) {
+      console.log(`[PingMonitor] Socket closed, ${closedBrowser} still running after grace — showing warning`);
+      showExtensionWarning(closedBrowser);
+    }
+  }, gracePeriod);
 }
 
 async function startSocketServer() {
@@ -82,80 +194,38 @@ async function startSocketServer() {
 
   socketServer = createServer((socket) => {
     console.log('[Socket] Native host connected');
-    socketClients.set(socket, { browser: null, lastPing: Date.now() });
+    socket.setEncoding('utf8');
+    socketClients.set(socket, { browser: null, identifiedByHost: false, lastPing: Date.now() });
+    const lineBuffer = createLineBuffer(MAX_PENDING_SOCKET_CHARS);
 
     // Push current blocklist immediately so new connections don't wait for a GET_BLOCKLIST
     if (currentBlocklist.length > 0) {
-      socket.write(JSON.stringify({
-        type: 'BLOCKLIST_UPDATE',
-        data: currentBlocklist,
-        timestamp: Date.now()
-      }) + '\n');
+      sendToSocket(socket, 'BLOCKLIST_UPDATE', { data: currentBlocklist });
     }
 
     // Push whitelist so extension can restore it after reinstall
-    socket.write(JSON.stringify({
-      type: 'WHITELIST_UPDATE',
+    sendToSocket(socket, 'WHITELIST_UPDATE', {
       data: currentWhitelist.filter(e => e.expiresAt > Date.now()),
-      timestamp: Date.now()
-    }) + '\n');
+    });
 
-    socket.on('data', (data) => {
-      const lines = data.toString().split('\n').filter(line => line.trim());
+    // Session last, so the blocklist is already in place when it starts
+    sendActiveSessionTo(socket);
+
+    socket.on('data', (chunk) => {
+      let lines;
+      try {
+        lines = lineBuffer.push(chunk);
+      } catch (error) {
+        console.error('[Socket] Dropping native host:', error.message);
+        socket.destroy();
+        return;
+      }
 
       lines.forEach(line => {
         try {
-          const message = JSON.parse(line);
-          const browserTag = message.browser ? ` (${message.browser})` : '';
-          console.log(`[Socket] Received from native host: ${message.type}${browserTag}`);
-
-          if (socketClients.has(socket)) socketClients.get(socket).lastPing = Date.now();
-
-          if (message.type === 'NATIVE_HOST_CONNECTED') {
-            if (message.browser) {
-              // Evict stale socket for this browser — old host may not have cleaned up
-              for (const [s, c] of socketClients) {
-                if (s !== socket && c.browser === message.browser) {
-                  console.log(`[Socket] Evicting stale ${message.browser} socket (new host connected)`);
-                  s.destroy();
-                  socketClients.delete(s);
-                }
-              }
-              if (socketClients.has(socket)) socketClients.get(socket).browser = message.browser;
-              browserLastConnected.set(message.browser, Date.now());
-              console.log(`[Socket] Host identified as ${message.browser} on connect`);
-            }
-          } else if (message.type === 'PING') {
-            const browser = message.browser || 'unknown';
-            if (socketClients.has(socket)) socketClients.get(socket).browser = browser;
-            browserLastConnected.set(browser, Date.now());
-            if (!connectedBrowsers.has(browser)) {
-              connectedBrowsers.add(browser);
-              if (mainWindow) mainWindow.webContents.send('extension-connected', browser);
-            }
-            if (!warningBrowserId || warningBrowserId === browser) cancelExtensionWarning();
-          } else if (message.type === 'GET_BLOCKLIST') {
-            console.log(`[Socket] Sending blocklist: ${currentBlocklist.length} entries`);
-            socket.write(JSON.stringify({
-              type: 'BLOCKLIST_RESPONSE',
-              data: currentBlocklist,
-              timestamp: Date.now()
-            }) + '\n');
-          } else if (message.type === 'GET_WHITELIST') {
-            const active = currentWhitelist.filter(e => e.expiresAt > Date.now());
-            console.log(`[Socket] Sending whitelist: ${active.length} entries`);
-            socket.write(JSON.stringify({
-              type: 'WHITELIST_RESPONSE',
-              data: active,
-              timestamp: Date.now()
-            }) + '\n');
-          } else if (message.type === 'WHITELIST_UPDATE') {
-            currentWhitelist = message.data.filter(e => e.expiresAt > Date.now());
-            console.log(`[Socket] Whitelist updated: ${currentWhitelist.length} entries`);
-            saveWhitelistToDisk(currentWhitelist);
-          }
+          handleHostMessage(socket, JSON.parse(line));
         } catch (error) {
-          console.error('[Socket] Error parsing message:', error);
+          console.error('[Socket] Error handling message:', error);
         }
       });
     });
@@ -168,20 +238,10 @@ async function startSocketServer() {
       if (browser && ![...socketClients.values()].some(c => c.browser === browser)) {
         connectedBrowsers.delete(browser);
       }
-      // Chrome: SW suspension is normal — alarm reconnects within 60s. 70s grace avoids false positives.
-      // Firefox: MV2 background is persistent, so disconnect means crash/disable. 5s grace.
-      if (pingMonitorActive && browser) {
-        const closedBrowser = browser;
-        const gracePeriod = closedBrowser === 'firefox' ? 5000 : 70000;
-        setTimeout(async () => {
-          // Cancel if browser already reconnected during grace period
-          if ([...socketClients.values()].some(c => c.browser === closedBrowser)) return;
-          if (!extensionWarningActive && await isBrowserRunning(closedBrowser)) {
-            console.log(`[PingMonitor] Socket closed, ${closedBrowser} still running after grace — showing warning`);
-            showExtensionWarning(closedBrowser);
-          }
-        }, gracePeriod);
-        // If browser unknown (PING never received before disconnect), browserScan handles it
+      // A browser name the host only guessed must not lead to that browser being closed.
+      // If the browser is unknown or unverified, browserScan handles it.
+      if (pingMonitorActive && browser && client.identifiedByHost) {
+        warnIfBrowserStaysDisconnected(browser);
       }
     });
 
@@ -192,6 +252,9 @@ async function startSocketServer() {
 
   socketServer.listen(SOCKET_PATH, () => {
     console.log(`[Socket] Server listening on ${SOCKET_PATH}`);
+    // /tmp is shared, so make sure only this user's native hosts can connect.
+    fs.chmod(SOCKET_PATH, SOCKET_FILE_MODE)
+      .catch(error => console.error('[Socket] Could not restrict socket permissions:', error.message));
   });
 
   socketServer.on('error', (error) => {
@@ -235,8 +298,8 @@ async function isBrowserRunning(browserId) {
 
 async function killBrowsers(browserId) {
   const targets = BROWSER_KILL_TARGETS[browserId] || [];
-  console.log(`[PingMonitor] Killing ${browserId} (${targets.join(', ')})`);
-  await Promise.all(targets.map(name => execFileAsync('pkill', ['-x', name]).catch(() => {})));
+  console.log(`[PingMonitor] Killing ${browserId} (${targets.map(([, pattern]) => pattern).join(', ')})`);
+  await Promise.all(targets.map(pkillArgs => execFileAsync('pkill', pkillArgs).catch(() => {})));
 }
 
 function destroyWarningWindow() {
@@ -302,15 +365,17 @@ function startPingMonitor() {
   if (pingMonitorActive) return;
   pingMonitorActive = true;
 
-  // Firefox MV2 background is persistent — detect hung connections via ping silence.
-  // Chrome MV3 SWs sleep and reconnect via alarm; socket-close grace handles disconnect detection.
+  // The host pings every 10 seconds for every browser, so silence means a hung connection.
+  // Chrome MV3 SW sleep/disconnects are covered by the longer socket-close grace instead.
+  // Hosts that only guessed their browser (or the unified repo's dev host, which has no
+  // heartbeat) are skipped: a guess must not lead to a browser being closed.
   setInterval(async () => {
     if (extensionWarningActive) return;
     const now = Date.now();
     for (const [, client] of socketClients) {
-      if (client.browser !== 'firefox') continue;
-      if (now - client.lastPing > 20000 && await isBrowserRunning('firefox')) {
-        showExtensionWarning('firefox');
+      if (!client.browser || !client.identifiedByHost) continue;
+      if (now - client.lastPing > HOST_SILENCE_LIMIT_MS && await isBrowserRunning(client.browser)) {
+        showExtensionWarning(client.browser);
         break;
       }
     }
@@ -343,7 +408,58 @@ function startPingMonitor() {
 
 // Install native messaging host on startup — runs in-process, no subprocess needed.
 // Files are copied into ~/.local/share/focusbear/ so snap Firefox's sandbox can reach them.
-const CHROME_EXTENSION_ID = 'dhjmacpmdnfhpghleebnngdhikmffcem';
+const NATIVE_HOST_NAME = 'com.focusbear.host';
+const NATIVE_HOST_MANIFEST_FILE = `${NATIVE_HOST_NAME}.json`;
+// Manifest names used before the host was renamed; removed so they don't outlive an upgrade.
+const LEGACY_NATIVE_HOST_MANIFEST_FILES = ['com.focusbear.native_host.json', 'com.focusbear.native.json'];
+// host.js imports hostProtocol.js, and package.json marks both as ES modules.
+const NATIVE_HOST_FILES = ['host.js', 'hostProtocol.js', 'package.json'];
+const FIREFOX_EXTENSION_ID = 'focusbear@focusbear.io';
+// ID of the legacy extension in src/extension-chrome (from its manifest "key"), which is what
+// the setup screen installs today. Add the unified extension's store ID here once it is published.
+const BUILT_IN_CHROME_EXTENSION_IDS = ['dhjmacpmdnfhpghleebnngdhikmffcem'];
+// Comma-separated extra IDs, so an unpacked development build can connect without hand-editing
+// manifests that the app rewrites on every launch.
+const EXTRA_CHROME_EXTENSION_IDS_ENV = 'FOCUSBEAR_CHROME_EXTENSION_IDS';
+const CHROME_EXTENSION_ID_PATTERN = /^[a-p]{32}$/;
+
+const FIREFOX_NATIVE_HOST_DIRS = [
+  ['.mozilla', 'native-messaging-hosts'],
+  ['snap', 'firefox', 'common', '.mozilla', 'native-messaging-hosts'],
+];
+const CHROMIUM_NATIVE_HOST_DIRS = [
+  ['.config', 'google-chrome', 'NativeMessagingHosts'],
+  ['.config', 'google-chrome-beta', 'NativeMessagingHosts'],
+  ['.config', 'google-chrome-unstable', 'NativeMessagingHosts'],
+  ['.config', 'chromium', 'NativeMessagingHosts'],
+  ['.config', 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'],
+  ['.config', 'opera', 'NativeMessagingHosts'],
+];
+
+function getChromeExtensionIds() {
+  const extraIds = (process.env[EXTRA_CHROME_EXTENSION_IDS_ENV] || '')
+    .split(',')
+    .map(id => id.trim())
+    .filter(Boolean);
+  const invalidIds = extraIds.filter(id => !CHROME_EXTENSION_ID_PATTERN.test(id));
+  if (invalidIds.length > 0) {
+    console.warn(`[Native Messaging] Ignoring invalid ${EXTRA_CHROME_EXTENSION_IDS_ENV} entries:`, invalidIds.join(', '));
+  }
+  const validExtraIds = extraIds.filter(id => CHROME_EXTENSION_ID_PATTERN.test(id));
+  return [...new Set([...BUILT_IN_CHROME_EXTENSION_IDS, ...validExtraIds])];
+}
+
+async function writeNativeHostManifests(dirSegmentsList, manifest) {
+  const manifestJson = JSON.stringify(manifest, null, 2);
+  for (const dirSegments of dirSegmentsList) {
+    const dir = join(homedir(), ...dirSegments);
+    await fs.mkdir(dir, { recursive: true }).catch(() => {});
+    await fs.writeFile(join(dir, NATIVE_HOST_MANIFEST_FILE), manifestJson).catch(() => {});
+    for (const legacyFile of LEGACY_NATIVE_HOST_MANIFEST_FILES) {
+      await fs.rm(join(dir, legacyFile), { force: true }).catch(() => {});
+    }
+  }
+}
 
 async function installNativeMessaging() {
   try {
@@ -359,8 +475,9 @@ async function installNativeMessaging() {
 
     const localNativeDir = join(homedir(), '.local', 'share', 'focusbear', 'native-messaging');
     await fs.mkdir(localNativeDir, { recursive: true });
-    await fs.copyFile(join(nativeSrcDir, 'host.js'),     join(localNativeDir, 'host.js'));
-    await fs.copyFile(join(nativeSrcDir, 'package.json'), join(localNativeDir, 'package.json'));
+    for (const file of NATIVE_HOST_FILES) {
+      await fs.copyFile(join(nativeSrcDir, file), join(localNativeDir, file));
+    }
 
     const localExtDir = join(homedir(), '.local', 'share', 'focusbear', 'extension');
     await fs.mkdir(localExtDir, { recursive: true });
@@ -375,41 +492,20 @@ async function installNativeMessaging() {
     await fs.writeFile(wrapperPath, `#!/bin/sh\nexec node "${join(localNativeDir, 'host.js')}" "$@"\n`);
     await fs.chmod(wrapperPath, 0o755);
 
-    // Write Firefox manifest to all known locations (regular + snap)
-    const firefoxManifest = JSON.stringify({
-      name: 'com.focusbear.native_host',
+    const nativeHostManifestBase = {
+      name: NATIVE_HOST_NAME,
       description: 'Focus Bear Native Messaging Host',
       path: wrapperPath,
       type: 'stdio',
-      allowed_extensions: ['focusbear@focusbear.io']
-    }, null, 2);
-    for (const dir of [
-      join(homedir(), '.mozilla', 'native-messaging-hosts'),
-      join(homedir(), 'snap', 'firefox', 'common', '.mozilla', 'native-messaging-hosts'),
-    ]) {
-      await fs.mkdir(dir, { recursive: true }).catch(() => {});
-      await fs.writeFile(join(dir, 'com.focusbear.native_host.json'), firefoxManifest).catch(() => {});
-    }
-
-    // Write Chrome/Chromium native messaging manifests
-    const chromeManifest = JSON.stringify({
-      name: 'com.focusbear.native_host',
-      description: 'Focus Bear Native Messaging Host',
-      path: wrapperPath,
-      type: 'stdio',
-      allowed_origins: [`chrome-extension://${CHROME_EXTENSION_ID}/`]
-    }, null, 2);
-    for (const dir of [
-      join(homedir(), '.config', 'google-chrome', 'NativeMessagingHosts'),
-      join(homedir(), '.config', 'google-chrome-beta', 'NativeMessagingHosts'),
-      join(homedir(), '.config', 'google-chrome-unstable', 'NativeMessagingHosts'),
-      join(homedir(), '.config', 'chromium', 'NativeMessagingHosts'),
-      join(homedir(), '.config', 'BraveSoftware', 'Brave-Browser', 'NativeMessagingHosts'),
-      join(homedir(), '.config', 'opera', 'NativeMessagingHosts'),
-    ]) {
-      await fs.mkdir(dir, { recursive: true }).catch(() => {});
-      await fs.writeFile(join(dir, 'com.focusbear.native_host.json'), chromeManifest).catch(() => {});
-    }
+    };
+    await writeNativeHostManifests(FIREFOX_NATIVE_HOST_DIRS, {
+      ...nativeHostManifestBase,
+      allowed_extensions: [FIREFOX_EXTENSION_ID],
+    });
+    await writeNativeHostManifests(CHROMIUM_NATIVE_HOST_DIRS, {
+      ...nativeHostManifestBase,
+      allowed_origins: getChromeExtensionIds().map(id => `chrome-extension://${id}/`),
+    });
 
     // Copy Chrome extension files and pack as .zip
     const localChromeExtDir = join(homedir(), '.local', 'share', 'focusbear', 'extension-chrome');
@@ -462,6 +558,139 @@ const urlGrabber = new SimpleUrlGrabber();
 
 // Unified focus session state
 let isFocusActive = false;
+
+// Session timing, so a reconnecting browser can be told how much time is left in the current
+// focus session, and so the session ends even when no browser is around to end it.
+const sessionTiming = createSessionTiming({
+  onExpire: () => {
+    console.log('[Session] Work and break time are up - ending session');
+    endFocusSession();
+  },
+});
+
+// Send a session event to all connected native messaging clients
+function emitSessionEvent(type, extra = {}, exceptSocket = null) {
+  let sent = 0;
+  for (const socket of socketClients.keys()) {
+    if (socket === exceptSocket) continue;
+    try {
+      sendToSocket(socket, type, extra);
+      sent++;
+    } catch (e) {
+      console.error('[Session] emit failed:', e);
+    }
+  }
+  console.log(`[Session] ${type} sent to ${sent} client(s)`);
+}
+
+// exceptSocket is the extension that asked for the change; it already knows, so it is not told again.
+function startFocusSession(detail, exceptSocket = null) {
+  isFocusActive = true;
+  focusState.setActive(true);
+  sessionTiming.begin(detail);
+  broadcastFocusState(true);
+  broadcastBlocklistUpdate(currentBlocklist);
+  emitSessionEvent(SESSION_EVENT.START, {
+    durationSeconds: detail.durationSeconds,
+    totalSeconds: detail.durationSeconds,
+    breakSeconds: detail.breakSeconds,
+    onBreak: false,
+    intention: detail.task,
+  }, exceptSocket);
+}
+
+function endFocusSession(exceptSocket = null) {
+  if (!isFocusActive) return false;
+  isFocusActive = false;
+  sessionTiming.clear();
+  focusState.setActive(false);
+  broadcastFocusState(false);
+  emitSessionEvent(SESSION_EVENT.CANCEL, {}, exceptSocket);
+  return true;
+}
+
+// The expiry timer allows browsers a grace period, so a request can arrive for a session whose
+// time is already up. Treat that session as over rather than letting it block the request.
+function endSessionIfElapsed(exceptSocket = null) {
+  if (isFocusActive && sessionTiming.hasElapsed()) endFocusSession(exceptSocket);
+}
+
+function setFocusSessionPaused(shouldPause, exceptSocket = null) {
+  if (!isFocusActive || sessionTiming.isPaused() === shouldPause) return false;
+  if (shouldPause) sessionTiming.pause(); else sessionTiming.resume();
+  emitSessionEvent(shouldPause ? SESSION_EVENT.PAUSE : SESSION_EVENT.RESUME, {}, exceptSocket);
+  return true;
+}
+
+// Ensure that newly connected browsers are up to date with currently running focus sessions
+function sendActiveSessionTo(socket) {
+  endSessionIfElapsed();
+  if (!isFocusActive) return;
+  const activeSession = sessionTiming.snapshot();
+  if (!activeSession) return;
+
+  try {
+    sendToSocket(socket, SESSION_EVENT.START, {
+      durationSeconds: activeSession.remainingSeconds,
+      totalSeconds: activeSession.totalSeconds,
+      breakSeconds: activeSession.breakSeconds,
+      onBreak: activeSession.onBreak,
+      intention: activeSession.task,
+    });
+    if (activeSession.isPaused) sendToSocket(socket, SESSION_EVENT.PAUSE);
+    console.log(`[Session] Caught up host (${activeSession.remainingSeconds}s left)`);
+  } catch (e) {
+    console.error('[Session] Failed to catch up host', e);
+  }
+}
+
+// Returns the detail to pass on to the renderer, or null when the request changed nothing.
+function applySessionRequest(socket, message) {
+  switch (message.type) {
+    case SESSION_REQUEST.START: {
+      if (isFocusActive) {
+        // The extension has started its own timer; replace it with the session already running
+        // here, otherwise its timer would later cancel a session it never owned.
+        console.log('[Session] START ignored - already running; re-syncing requester');
+        sendActiveSessionTo(socket);
+        return null;
+      }
+      const detail = sanitizeSessionDetail(message);
+      startFocusSession(detail, socket);
+      return detail;
+    }
+    case SESSION_REQUEST.PAUSE:
+      return setFocusSessionPaused(true, socket) ? {} : null;
+    case SESSION_REQUEST.RESUME:
+      return setFocusSessionPaused(false, socket) ? {} : null;
+    case SESSION_REQUEST.CANCEL:
+      return endFocusSession(socket) ? {} : null;
+    default:
+      return null;
+  }
+}
+
+// Handles session control requests received from the browser extension
+function handleSessionRequest(socket, message) {
+  endSessionIfElapsed(socket);
+  const detail = applySessionRequest(socket, message);
+  if (!detail) {
+    console.log(`[Session] ${message.type} ignored`);
+    return;
+  }
+
+  // Groundwork: no renderer listens for this yet. It lets a future session UI pick up the
+  // duration / task of a session started from the browser.
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('extension-session-request', { action: message.type, ...detail });
+  }
+}
+
+// Handle Pause/Resume requests from the desktop application's UI.
+// Groundwork: exposed to the renderer as setFocusPaused, which no screen calls yet.
+ipcMain.on('focus-session-pause', function(event, paused) {
+  setFocusSessionPaused(!!paused);
+});
 
 function getWebviewContainerBounds() {
     const bounds = mainWindow.getBounds();
@@ -645,17 +874,15 @@ ipcMain.on('quit-channel', function() {
     app.quit();
 });
 
-ipcMain.on('focus-session-true', function(event) {
+ipcMain.on('focus-session-true', function(event, opts) {
+    endSessionIfElapsed();
     if (isFocusActive) {
         event.sender.send('focus-session-result', 'Focus session already active');
         return;
     }
 
     // Native messaging extension handles blocking
-    isFocusActive = true;
-    focusState.setActive(true);
-    broadcastFocusState(true);
-    broadcastBlocklistUpdate(currentBlocklist);
+    startFocusSession(sanitizeSessionDetail(opts));
     console.log('Focus session started (native messaging extension)');
 
     try {
@@ -674,9 +901,7 @@ ipcMain.on('focus-session-false', function(event) {
     }
 
     // Native messaging extension handles blocking
-    isFocusActive = false;
-    focusState.setActive(false);
-    broadcastFocusState(false);
+    endFocusSession();
     console.log('Focus session ended');
 
     try {
@@ -826,7 +1051,7 @@ function handleAuthRedirect(url) {
     }
 }
 
-//Webiew Handling
+//Webview Handling
 ipcMain.on('switch-webview', function(event, webViewId, metadata) {
     console.log(`[Main Process] switch-webview called for ${webViewId}`);
     console.log(`[Main Process] Metadata:`, {
@@ -1018,9 +1243,7 @@ ipcMain.handle('cleanup-app-data', async function() {
   let success = true;
 
   try {
-    if (isFocusActive) {
-      isFocusActive = false;
-      focusState.setActive(false);
+    if (endFocusSession()) {
       details.push('Stopped active focus session');
     }
 
@@ -1045,6 +1268,26 @@ ipcMain.handle('cleanup-app-data', async function() {
     } catch (error) {
       console.log('Settings file not found or already removed');
     }
+
+    // Remove native messaging files created by installNativeMessaging()
+    const home = homedir();
+    const nativeMessagingPaths = [
+      join(home, '.local', 'share', 'focusbear'),
+      join(home, '.local', 'bin', 'focusbear-native-host'),
+      getWhitelistPath(),
+      ...[...FIREFOX_NATIVE_HOST_DIRS, ...CHROMIUM_NATIVE_HOST_DIRS].flatMap(dirSegments =>
+        [NATIVE_HOST_MANIFEST_FILE, ...LEGACY_NATIVE_HOST_MANIFEST_FILES]
+          .map(file => join(home, ...dirSegments, file))),
+    ];
+
+    for (const target of nativeMessagingPaths) {
+      try {
+        await fs.rm(target, { recursive: true, force: true});
+      } catch (error) {
+        console.log(`Could not remove ${target}:`, error.message);
+      }
+    }
+    details.push('Removed native messaging host and browser connection files');
 
     return {
       success: true,

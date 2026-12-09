@@ -16,6 +16,7 @@
     "build:dev": "vite build --mode development",
     "lint": "eslint .",
     "preview": "vite preview",
+    "test": "node --test \"tests/*.test.js\"",
     "package": "npm run build && electron-builder --linux AppImage",
     "package:all": "npm run build && electron-builder --linux AppImage deb",
     "package:full": "npm run build && electron-builder --linux AppImage deb rpm",
@@ -129,8 +130,8 @@
         "to": "native-messaging",
         "filter": [
           "host.js",
+          "hostProtocol.js",
           "install.js",
-          "manifest.json",
           "package.json"
         ]
       },

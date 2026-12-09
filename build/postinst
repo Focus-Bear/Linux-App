@@ -4,7 +4,9 @@ set -e
 APP_DIR="/opt/Focus Bear"
 NATIVE_HOST_DEST="/usr/local/bin/focusbear-native-host"
 FIREFOX_MANIFEST_DIR="/usr/lib/mozilla/native-messaging-hosts"
-MANIFEST_NAME="com.focusbear.native_host.json"
+MANIFEST_NAME="com.focusbear.host.json"
+# Name used before the host was renamed. Removed on install so an upgrade doesn't leave it behind.
+LEGACY_MANIFEST_NAME="com.focusbear.native_host.json"
 
 # ── Dependency Checker ───────────────────────────────────────────────────────
 # Check for required dependencies and prompt to install if missing
@@ -213,13 +215,14 @@ chmod 755 "$NATIVE_HOST_DEST"
 
 # System-wide Firefox manifest (applies to all users without per-user setup)
 mkdir -p "$FIREFOX_MANIFEST_DIR"
+rm -f "$FIREFOX_MANIFEST_DIR/$LEGACY_MANIFEST_NAME"
 MANIFEST_SRC="${APP_DIR}/resources/native-messaging/$MANIFEST_NAME"
 if [ -f "$MANIFEST_SRC" ]; then
     cp "$MANIFEST_SRC" "$FIREFOX_MANIFEST_DIR/$MANIFEST_NAME"
 else
     cat > "$FIREFOX_MANIFEST_DIR/$MANIFEST_NAME" << 'MANIFEST'
 {
-  "name": "com.focusbear.native_host",
+  "name": "com.focusbear.host",
   "description": "Focus Bear Native Messaging Host",
   "path": "/usr/local/bin/focusbear-native-host",
   "type": "stdio",
