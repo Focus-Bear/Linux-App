@@ -132,6 +132,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Run unit tests
+        run: npm test
+
       # ----------------------------------------------------------
       # 8. Inject Auth0 credentials into .env
       # ----------------------------------------------------------
