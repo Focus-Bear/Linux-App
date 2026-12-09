@@ -48,7 +48,13 @@ The generated launcher invokes the Node.js executable used to run the registrati
 
 Firefox's host manifest uses the extension ID configured for the Firefox extension. For Chromium browsers, the extension ID in the manifest must match the ID of the installed extension.
 
-In development, a developer may need to update the configured Chrome extension ID to match the ID shown by their unpacked development build. The current repository has a hard-coded development ID; when the extension is published, this should be changed to the production extension ID. If the IDs do not match, Chromium browsers can reject the native host connection with an error such as “Access to the specified native messaging host is forbidden.”
+The app allows the extension IDs in `BUILT_IN_CHROME_EXTENSION_IDS` (`src/electron/main.js`). Today that is the ID of the legacy extension in `src/extension-chrome`; the unified extension's store ID should be added once it is published. An unpacked development build has its own ID, shown on the browser's extensions page. To let it connect, start the app with that ID in `FOCUSBEAR_CHROME_EXTENSION_IDS` (comma-separated for several):
+
+```bash
+FOCUSBEAR_CHROME_EXTENSION_IDS=<chrome-extension-id> npm start
+```
+
+The app rewrites its manifests on every launch, so a hand-edited manifest does not last. If the IDs do not match, Chromium browsers reject the native host connection with an error such as “Access to the specified native messaging host is forbidden.”
 
 ### Key Features
 
@@ -117,6 +123,8 @@ Three things can write native messaging manifests: the package scripts (a system
 
 4. Restart the browser after changing native messaging manifests or extension IDs.
 
+> **Running the app as well?** `register-linux-host.js` points the browser at the extension repository's own `host.js`, and the app overwrites those manifests with its own host on its next launch. The repository's host does not send the 10-second heartbeat or identify the browser itself, so the app does not monitor it and will not show the disconnected-extension warning for it. To test the monitoring, use the app's host: launch the app with `FOCUSBEAR_CHROME_EXTENSION_IDS` set (see above) instead of running the registration script.
+
 For the current cross-platform registration instructions and message protocol, see `focus_bear/native-messaging/README.md` in the consolidated extension repository.
 
 ## File locations and troubleshooting
@@ -149,7 +157,7 @@ Inspect the extension console:
 - **Firefox:** `about:debugging#/runtime/this-firefox` → Focus Bear → **Inspect**
 - **Chromium browsers:** `chrome://extensions` → Focus Bear → **service worker (if this build uses one)**
 
-If Chrome extension fails to connect, verify `com.focus.host.json` has the correct id:
+If Chrome extension fails to connect, verify `com.focusbear.host.json` has the correct id:
 ```bash
 nano ~/.config/google-chrome/NativeMessagingHosts/com.focusbear.host.json
 ```

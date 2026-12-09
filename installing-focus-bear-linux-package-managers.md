@@ -4,7 +4,7 @@ This document describes how to install, verify, and uninstall the Focus Bear Lin
 
 ## After Installing (all formats)
 
-Launch Focus Bear. The first-run setup screen asks which browsers you use (Firefox, Chrome, Chromium, Brave or Opera) and shows where to add the **Focus Bear** for each. The screen confirms when the extension has connected, and you can continue once every browser you selected is connected. The packages install the native messaging host but not the extension, so add the extension to each browser seperately.
+Launch Focus Bear. The first-run setup screen asks which browsers you use (Firefox, Chrome, Chromium, Brave or Opera) and shows how to load the **Focus Bear extension** for each. Until the unified extension is published, these are the legacy extensions the app unpacks into `~/.local/share/focusbear/` (a temporary add-on `.xpi` for Firefox, an unpacked folder for Chromium browsers). The screen confirms when the extension has connected, and you can continue once every browser you selected is connected. The packages install the native messaging host but not the extension, so add the extension to each browser separately.
 
 The native messaging host runs under `node`, so Node.js must be installed. The deb and rpm packages declare it as a dependency; with an AppImage you need to install it yourself.
 

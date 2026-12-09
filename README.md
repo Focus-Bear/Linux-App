@@ -120,7 +120,7 @@ focusbear &
 
 ### 3. Add the Browser Extension
 
-On first launch, the setup screen asks which browsers you use (Firefox, Chrome, Chromium, Brave or Opera) and shows where to get the **Focus Bear extension** for each one. Add the extension from the link shown. The screen confirms once the extension has connected to the app, and you can continue after every browser you selected is connected.
+On first launch, the setup screen asks which browsers you use (Firefox, Chrome, Chromium, Brave or Opera) and shows how to load the **Focus Bear extension** for each one. Until the unified extension is published, these are the legacy extensions the app unpacks into `~/.local/share/focusbear/`: a temporary add-on (`focusbear-extension.xpi`) for Firefox and an unpacked folder (`extension-chrome`) for Chromium browsers. The screen confirms once the extension has connected to the app, and you can continue after every browser you selected is connected.
 
 Developers loading unpacked builds should follow [docs/BLOCKING.md](docs/BLOCKING.md#development-setup) instead.
 

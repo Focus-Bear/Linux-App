@@ -20,7 +20,7 @@ Previously the installer copied `host.js` to `/usr/local/bin` and required root.
 
 ```
 ~/.local/bin/focusbear-native-host                 ← launcher (runs node on host.js)
-~/.local/share/focusbear/native-messaging/         ← host.js + package.json
+~/.local/share/focusbear/native-messaging/         ← host.js + hostProtocol.js + package.json
 ~/.local/share/focusbear/extension/                ← Legacy Firefox extension files
 ~/.local/share/focusbear/extension-chrome/         ← Legacy Chrome-family extension files
 ~/.local/share/focusbear/focusbear-extension.xpi   ← zipped Legacy Firefox extension (for manual installs)
@@ -38,7 +38,7 @@ Previously the installer copied `host.js` to `/usr/local/bin` and required root.
 ```
 
 Notes:
-- The Firefox manifest allows the add-on ID `focusbear@focusbear.io`. The Chromium-family manifests allow one extension origin, set by `CHROME_EXTENSION_ID` in `src/electron/main.js`.
+- The Firefox manifest allows the add-on ID `focusbear@focusbear.io`. The Chromium-family manifests allow the extension IDs in `BUILT_IN_CHROME_EXTENSION_IDS` in `src/electron/main.js`, plus any listed in the `FOCUSBEAR_CHROME_EXTENSION_IDS` environment variable (comma-separated) when the app starts.
 - Everything is rewritten on every launch, so manifests and copies stay in sync with the packaged version. Local edits to these files do not survive a restart.
 - The launcher calls `node`, so Node.js must be installed.
 - The `.xpi` and `.zip` need the system `zip` binary. They exist for manual installs of the legacy extensions (snap Firefox's file portal can only hand over one file, so the extension is zipped into a single `.xpi`).
